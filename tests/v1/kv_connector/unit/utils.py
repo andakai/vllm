@@ -95,7 +95,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
     assert not scheduler._parked_reservations
     assert not scheduler._kv_fetch_stages
     assert not any(scheduler._kv_fetch_counts.values())
-    assert not scheduler._aborted_kv_loads
+    assert not scheduler.ledger.num_finished_imports
 
     # EncoderCacheManager.
     assert len(scheduler.encoder_cache_manager.freed) == 0

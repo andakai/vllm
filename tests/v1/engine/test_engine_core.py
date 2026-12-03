@@ -822,8 +822,9 @@ def _pausable_engine_core_proc() -> EngineCoreProc:
     core.engines_running = False
     core._idle_state_callbacks = []
     core._pending_pauses = []
-    # The scheduler's pause table: by default a pause may complete.
-    core.scheduler.quiesced.return_value = True
+    # By default every pause may complete.
+    core.scheduler.has_pending_flush.return_value = False
+    core.scheduler.kv_blocks_in_use.return_value = False
     core.scheduler.ledger.needs_driving.return_value = False
     return core
 
@@ -886,19 +887,23 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
 
 
 @pytest.mark.parametrize(
-    "pause_state,has_requests,has_batches",
+    "pause_state,blocks_in_use,has_batches",
     [
         pytest.param(PauseState.UNPAUSED, False, False, id="not-paused"),
-        pytest.param(PauseState.PAUSED_ALL, True, False, id="pending-requests"),
+        pytest.param(PauseState.PAUSED_ALL, True, False, id="blocks-in-use"),
         pytest.param(PauseState.PAUSED_ALL, False, True, id="pending-batches"),
     ],
 )
-def test_kv_cache_release_rejects_unsafe_state(pause_state, has_requests, has_batches):
+def test_kv_cache_release_rejects_unsafe_state(pause_state, blocks_in_use, has_batches):
     """Reject release before touching caches or memory if work can still use KV."""
     core = _pausable_engine_core_proc()
     core.scheduler.pause_state = pause_state
-    core.scheduler.has_requests.return_value = has_requests
-    core.batch_queue = [object()] if has_batches else None
+    core.scheduler.kv_blocks_in_use.return_value = blocks_in_use
+    core.batch_queue = (
+        deque([(Future(), MagicMock(total_num_scheduled_tokens=8), None)])
+        if has_batches
+        else None
+    )
     core._reset_caches = MagicMock()
 
     with pytest.raises(RuntimeError, match="requires a completed pause"):
@@ -1064,12 +1069,7 @@ def _core_with_retained_exports() -> EngineCoreProc:
     cache-preserving keep pause must not wait for them."""
     core = _pausable_engine_core_proc()
     core.scheduler.has_requests.return_value = True
-    core.scheduler.finished_req_ids = set()
-
-    def quiesced(mode, clear_cache):
-        return mode == "keep" and not clear_cache
-
-    core.scheduler.quiesced.side_effect = quiesced
+    core.scheduler.kv_blocks_in_use.return_value = True
     return core
 
 
@@ -1096,9 +1096,8 @@ def test_other_pauses_wait_for_the_ledger(mode, clear_cache):
     result = EngineCoreProc.pause_scheduler(core, mode=mode, clear_cache=clear_cache)
     assert isinstance(result, Future) and not result.done()
     assert len(core._pending_pauses) == 1
-    # The reads complete: the scheduler reports the row satisfied.
-    core.scheduler.quiesced.side_effect = None
-    core.scheduler.quiesced.return_value = True
+    # The reads complete: no block is in use any more.
+    core.scheduler.kv_blocks_in_use.return_value = False
     core._maybe_finish_pause()
     assert result.result(timeout=0) is None
     assert core._pending_pauses == []
@@ -1138,12 +1137,11 @@ def test_resume_fails_pending_pause():
 def _draining_core() -> EngineCoreProc:
     """An engine still draining requests: no pause row holds yet."""
     core = _pausable_engine_core_proc()
-    core.scheduler.finished_req_ids = set()
     core.scheduler.finish_requests.return_value = []
     core._send_abort_outputs = MagicMock()
     core._reset_caches = MagicMock()
     core._set_kv_cache_reclaimable = MagicMock()
-    core.scheduler.quiesced.return_value = False
+    core.scheduler.kv_blocks_in_use.return_value = True
     return core
 
 
@@ -1156,7 +1154,7 @@ def test_overlapping_pauses_each_get_a_result(second):
     assert first is not other
     assert len(core._pending_pauses) == 2
     # The engine drains: both rows hold and both callers are answered.
-    core.scheduler.quiesced.return_value = True
+    core.scheduler.kv_blocks_in_use.return_value = False
     core._notify_idle_state_callbacks()
     assert first.result(timeout=0) is None
     assert other.result(timeout=0) is None
@@ -1165,17 +1163,17 @@ def test_overlapping_pauses_each_get_a_result(second):
 
 def test_overlapping_pauses_complete_on_their_own_rows():
     core = _draining_core()
-    cleared = EngineCoreProc.pause_scheduler(core, mode="wait", clear_cache=True)
-    kept = EngineCoreProc.pause_scheduler(core, mode="abort", clear_cache=False)
-    # The engine drains, but a block is still pinned: only the row that does
-    # not clear the cache holds.
-    core.scheduler.quiesced.side_effect = lambda mode, clear: not clear
+    # Finished requests are not flushed yet: no row holds.
+    core.scheduler.has_pending_flush.return_value = True
+    cleared = EngineCoreProc.pause_scheduler(core, mode="abort", clear_cache=True)
+    kept = EngineCoreProc.pause_scheduler(core, mode="keep", clear_cache=False)
+    # Flushed, but a block is still in use: only the keep pause holds.
+    core.scheduler.has_pending_flush.return_value = False
     core._maybe_finish_pause()
     assert kept.result(timeout=0) is None
     assert not cleared.done()
     assert len(core._pending_pauses) == 1
-    core.scheduler.quiesced.side_effect = None
-    core.scheduler.quiesced.return_value = True
+    core.scheduler.kv_blocks_in_use.return_value = False
     core._maybe_finish_pause()
     assert cleared.result(timeout=0) is None
 

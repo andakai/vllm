@@ -28,10 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    ExportRelease,
-    KVConnectorMetadata,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -48,11 +45,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.kv_transfer_ledger import (
-    KVTransferLedger,
-    TransferDirection,
-    TransferState,
-)
+from vllm.v1.core.sched.kv_transfer_ledger import ImportState, KVTransferLedger
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -278,11 +271,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
-        # Every transfer that pins this engine's blocks or needs it to keep
-        # stepping, as explicit entries instead of queue-length arithmetic.
         self.ledger = KVTransferLedger()
-        # Set by a pause that clears the cache, until resume: requests added
-        # meanwhile would load KV computed with the weights being replaced.
+        # Set by a clearing pause until resume: new imports would load KV
+        # computed with the old weights.
         self._retract_new_imports = False
 
         # Grammar compilation failures to finish as per-request errors in
@@ -518,7 +509,6 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
-        self._aborted_kv_loads: set[str] = set()
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -2882,7 +2872,7 @@ class Scheduler(SchedulerInterface):
         return limit is None or (
             self._kv_fetch_counts[KV_FETCH_IN_PROGRESS]
             + self._kv_fetch_counts[KV_FETCH_COMPLETED_WAITING]
-            + len(self._aborted_kv_loads)
+            + self.ledger.num_finished_imports
             < limit
         )
 
@@ -3125,11 +3115,8 @@ class Scheduler(SchedulerInterface):
                     # Count P/D requests on arrival: connector matching is
                     # skipped while all run slots are taken.
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
-                    # A remote engine holds KV for this request from now on.
                     self.ledger.open_import(request)
                     if self._retract_new_imports:
-                        # Prefill locally instead, and stop renewing the
-                        # remote's lease so its blocks are released.
                         self.retract_kv_transfers()
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
@@ -3206,16 +3193,11 @@ class Scheduler(SchedulerInterface):
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
-            if delay_free_blocks:
-                self._aborted_kv_loads.add(request.request_id)
 
         if loads_in_flight and self.connector is not None:
-            # The remote need not hold (or wait to produce) KV nobody wants:
-            # the load then settles quickly and frees its blocks.
             self.connector.cancel_kv_transfers([], loads_in_flight)
         if finish_all and finished_status == RequestStatus.FINISHED_ABORTED:
-            # Aborting everything also stops holding finished requests' blocks
-            # for remote readers, which may be paused or gone as well.
+            # Remote readers may be paused or gone as well.
             self.drop_retained_exports()
 
         return valid_requests
@@ -3230,8 +3212,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
-        kv_delay_free, kv_xfer_params = self._connector_finished(request)
-        connector_delay_free_blocks = kv_delay_free
+        connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
@@ -3251,16 +3232,14 @@ class Scheduler(SchedulerInterface):
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
         if connector_delay_free_blocks:
-            # A remote reader (or an async save) still needs the blocks.
             self.ledger.open_export(
                 request, droppable=not ec_delay_free and self.connector is not None
             )
         if delay_free_blocks:
-            # An import is in flight; its completion frees the blocks.
             self.ledger.mark_finished(request)
         else:
-            # A pending or already-consumed import pins nothing any more.
-            self.ledger.close(request_id, TransferDirection.IMPORT)
+            # A pending or received import pins nothing.
+            self.ledger.close_import(request_id)
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -3269,18 +3248,14 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
-        self.ledger.drop_request(request.request_id)
+        self.ledger.close_request(request.request_id)
         self._free_request_blocks(request)
-        self.requests.pop(request.request_id, None)
+        del self.requests[request.request_id]
 
-    def _free_if_unreferenced(self, request: Request) -> bool:
-        """Free a finished request's blocks unless another transfer still
-        pins them (e.g. a save still in flight after its load completed)."""
-        assert request.is_finished()
-        if self.ledger.is_referenced(request.request_id):
-            return False
-        self._free_blocks(request)
-        return True
+    def _free_if_unreferenced(self, request: Request) -> None:
+        """Free a finished request's blocks unless a transfer still pins them."""
+        if not self.ledger.is_referenced(request.request_id):
+            self._free_blocks(request)
 
     @property
     def pause_state(self) -> PauseState:
@@ -3375,66 +3350,58 @@ class Scheduler(SchedulerInterface):
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
             return True
-        # Finished requests whose blocks a transfer still pins (a retained
-        # export, or an import that was in flight when they finished).
         return self.ledger.has_retained()
 
     def has_requests(self) -> bool:
-        # The engine keeps stepping while there is anything to schedule, any
-        # finished request to flush, or any KV transfer to drive. Transfers
-        # need steps even when nothing is schedulable: a paused decoder must
-        # keep renewing its leases and collecting completions, a paused
-        # prefiller must keep observing the reads of its retained exports.
-        # has_pending_push_work() covers push-mode WRITEs the connector tracks
-        # on its own.
+        # Override the interface default to also keep the engine alive while a
+        # connector still has pending push work (e.g. push-mode WRITE transfers
+        # in flight after all "live" requests have finished). Without this hook
+        # the engine would quiesce before the connector can drain completions.
+        # TODO: replace with a more general mechanism for connectors to keep
+        # the scheduler alive.
+        # The ledger keeps it alive while KV transfers need driving, e.g. a
+        # paused decoder that still renews its leases.
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
             or self.ledger.needs_driving()
-            or (self.connector is not None and self.connector.has_pending_push_work())
-            or (
-                self.ec_connector is not None
-                and self.ec_connector.has_pending_push_work()
-            )
+            or self._has_pending_push_work()
         )
 
-    def drop_retained_exports(self) -> int:
-        """Stop holding finished requests' blocks for remote readers (an abort
-        of all requests, or a pause that clears the cache). Exports a
-        connector also holds for other reasons (e.g. an async save) are kept.
+    def has_pending_flush(self) -> bool:
+        return bool(self.finished_req_ids or self.dropped_streaming_updates)
 
-        The connector decides whether it can cancel them (`ExportRelease`).
-        Either way their blocks are freed only on its finished_sending, once
-        no read in flight uses them. Returns how many exports were dropped."""
-        entries = self.ledger.droppable_exports()
-        if not entries:
-            return 0
-        assert self.connector is not None
-        release = self.connector.cancel_kv_transfers([e.request for e in entries], [])
-        if release == ExportRelease.KEPT:
-            for entry in entries:
-                entry.droppable = False
-            return 0
-        for entry in entries:
-            entry.state = TransferState.DROPPING
-        return len(entries)
+    def kv_blocks_in_use(self) -> bool:
+        # Pending imports pin nothing and wait through a pause.
+        return (
+            self.has_unfinished_requests()
+            or self.ledger.pins_blocks()
+            or self._has_pending_push_work()
+        )
+
+    def _has_pending_push_work(self) -> bool:
+        return (
+            self.connector is not None and self.connector.has_pending_push_work()
+        ) or (
+            self.ec_connector is not None and self.ec_connector.has_pending_push_work()
+        )
+
+    def drop_retained_exports(self) -> None:
+        """Ask the connector to cancel exports kept only for remote readers.
+        Their blocks are still freed on finished_sending."""
+        exports = self.ledger.take_droppable_exports()
+        if exports:
+            assert self.connector is not None
+            self.connector.cancel_kv_transfers(exports, [])
 
     def retract_kv_transfers(self) -> None:
-        """The action of a pause that keeps requests but clears the cache: the
-        reset needs every block back, and KV that a transfer moves was
-        computed with the weights being replaced.
+        """For a pause that keeps requests but clears the cache: drop exports
+        kept for remote readers and turn every live import into a local
+        prefill. A load in flight is discarded once it settles.
 
-        Exports kept for remote readers are dropped. Every import of a live
-        request becomes a local prefill: the remote is told to drop the KV, a
-        load not started is cancelled, and a load in flight is waited for and
-        then discarded, as its blocks may still be written. The requests stay
-        queued and prefill with the new weights after the pause.
-
-        Called again until the pause completes, for the exports of prefills
-        that were in flight, and for each request added until resume: a
-        paused decoder that kept its lease renewals would hold the remote's
-        blocks until it resumes.
+        Called again until the pause completes and for each request added
+        until resume, as new exports and imports appear meanwhile.
         """
         self._retract_new_imports = True
         self.drop_retained_exports()
@@ -3447,18 +3414,16 @@ class Scheduler(SchedulerInterface):
             retracted.append(request)
             if request.kv_transfer_params is not None:
                 request.kv_transfer_params["do_remote_prefill"] = False
-            if entry.state == TransferState.PENDING:
-                # Nothing allocated yet; it simply prefills locally.
-                self.ledger.close(request_id, TransferDirection.IMPORT)
+            if entry.state == ImportState.PENDING:
+                self.ledger.close_import(request_id)
                 self._set_kv_fetch_stage(request, None)
                 if request in self.async_kv_waiting:
                     self.async_kv_waiting.remove_request(request)
                     self.waiting.add_request(request)
-            elif entry.state == TransferState.CLOSING or (
+            elif entry.state == ImportState.RECEIVED or (
                 self.deferred_loads.pop(request_id, None) is not None
             ):
-                # Received but not promoted yet, or allocated but its load
-                # never started: nothing writes the blocks any more.
+                # Nothing writes the blocks any more.
                 self._restart_import_locally(request)
             else:
                 # The load is in flight; restart once it settles.
@@ -3470,7 +3435,7 @@ class Scheduler(SchedulerInterface):
         """Discard a retracted import's KV and queue its request to prefill
         locally from scratch."""
         request_id = request.request_id
-        self.ledger.close(request_id, TransferDirection.IMPORT)
+        self.ledger.close_import(request_id)
         self.finished_recving_kv_req_ids.discard(request_id)
         self.failed_recving_kv_req_ids.discard(request_id)
         self._set_kv_fetch_stage(request, None)
@@ -3489,38 +3454,6 @@ class Scheduler(SchedulerInterface):
                 else RequestStatus.WAITING
             )
             self.waiting.prepend_request(request)
-
-    def quiesced(self, mode: str, clear_cache: bool) -> bool:
-        """Whether a pause of this mode may complete, as far as the scheduler
-        is concerned (the engine core adds the device-side conditions).
-
-        mode   compute            outputs   KV transfers (ledger)
-        keep   nothing scheduled  flushed   ignored: they outlive the pause
-        wait   drained            flushed   nothing pins a block
-        abort  drained            flushed   nothing pins a block (remote-read
-                                            exports dropped, loads of aborted
-                                            requests withdrawn)
-        keep+clear behaves like wait here: a cache reset needs every block
-        back. Its action (retract_kv_transfers) drops remote-read exports
-        and turns imports into local prefills, so only the transfers in
-        flight are waited for.
-        """
-        if self.finished_req_ids or self.dropped_streaming_updates:
-            return False
-        if mode == "keep" and not clear_cache:
-            return True
-        # Nothing schedulable under this pause state, no block pinned by a
-        # transfer, no push-mode write in flight. Pending imports (requests
-        # not yet allocated) pin nothing and keep waiting through the pause.
-        return not (
-            self.has_unfinished_requests()
-            or self.ledger.pins_blocks()
-            or (self.connector is not None and self.connector.has_pending_push_work())
-            or (
-                self.ec_connector is not None
-                and self.ec_connector.has_pending_push_work()
-            )
-        )
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
@@ -3554,8 +3487,7 @@ class Scheduler(SchedulerInterface):
                 ]
             )
 
-        # KV transfers can still hold blocks (see retract_kv_transfers); the
-        # caller may retry once they settle.
+        # Fails while KV transfers still pin blocks; the caller retries.
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
 
         if reset_connector:
@@ -3878,7 +3810,7 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
-        self.ledger.close(request.request_id, TransferDirection.IMPORT)
+        self.ledger.close_import(request.request_id)
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
@@ -3933,41 +3865,27 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            entry = self.ledger.complete(req_id, TransferDirection.IMPORT)
-            req = entry.request if entry is not None else self.requests.get(req_id)
-            if req is None:
-                logger.warning(
-                    "Ignoring finished_recving for unknown request %s", req_id
-                )
-                continue
-            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS and (
-                entry is not None and entry.retracted
+            assert req_id in self.requests
+            req = self.requests[req_id]
+            self.ledger.import_received(req_id)
+            if (
+                req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and self.ledger.is_retracted(req_id)
             ):
-                # Retracted by a clearing pause: its KV is discarded.
                 self._restart_import_locally(req)
             elif req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
                 assert RequestStatus.is_finished(req.status)
-                self._aborted_kv_loads.discard(req_id)
-                # The request finished while loading; the load no longer pins
-                # its blocks, but a save (export) still might.
-                self.ledger.close(req_id, TransferDirection.IMPORT)
+                # An export may still pin the blocks.
+                self.ledger.close_import(req_id)
                 self._free_if_unreferenced(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            entry = self.ledger.close(req_id, TransferDirection.EXPORT)
-            if entry is None:
-                # Already released (expired, aborted) or never ours: nothing pins
-                # blocks for it, so there is nothing to free.
-                logger.warning(
-                    "Ignoring finished_sending for request %s without a retained "
-                    "export",
-                    req_id,
-                )
-                continue
-            self._free_if_unreferenced(entry.request)
+            assert req_id in self.requests
+            self.ledger.close_export(req_id)
+            self._free_if_unreferenced(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
         self,

@@ -145,22 +145,6 @@ class KVConnectorRole(enum.Enum):
     WORKER = 1
 
 
-class ExportRelease(enum.Enum):
-    """How the blocks of cancelled exports may be freed
-    (see `KVConnectorBase_V1.cancel_kv_transfers`). Either way the scheduler
-    frees them only on the connector's finished_sending: a block is reused
-    only once no reader or writer can still access it."""
-
-    # Not cancelled: the connector reports each export in finished_sending
-    # as usual (the read completed, its lease expired, or local work such as
-    # an async save ended).
-    KEPT = enum.auto()
-    # Cancelled: the connector fails the reads that have not started and
-    # reports each export in finished_sending once no read in flight uses
-    # its blocks.
-    FREE_ON_FINISHED_SENDING = enum.auto()
-
-
 class KVConnectorHandshakeMetadata(ABC):  # noqa: B024
     """Metadata used for out of band connector handshake between
     P/D workers. This needs to serializable.
@@ -749,27 +733,22 @@ class KVConnectorBase_V1(ABC):
 
     def cancel_kv_transfers(
         self, exports: list["Request"], imports: list["Request"]
-    ) -> ExportRelease:
+    ) -> None:
         """The scheduler no longer wants these transfers (an abort, or a
         pause that clears the cache).
+
+        A cancelled export's blocks are still freed only on its
+        finished_sending, so report it only once no read in flight uses them.
 
         Args:
             exports: finished requests whose blocks were kept (delayed free
                 from `request_finished()`) for remote readers.
-            imports: requests whose remote KV is no longer wanted: aborted
-                while their load was in flight, or turned into local
-                prefills. The remote engine may stop holding it; a load in
-                flight still reports `finished_recving` (possibly as failed)
-                before its blocks are freed.
-
-        Returns:
-            How the exports' blocks may be freed. The default keeps them
-            until the connector reports them finished, as before. A connector
-            may cancel them only if it can tell when no read in flight still
-            uses their blocks.
+            imports: requests whose remote KV is no longer wanted. A load
+                in flight still reports `finished_recving` before its blocks
+                are freed.
 
         """
-        return ExportRelease.KEPT
+        return
 
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires

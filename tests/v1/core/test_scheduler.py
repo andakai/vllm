@@ -28,7 +28,6 @@ from vllm.distributed.aux_output_connector.connector import (
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
-from vllm.distributed.kv_transfer.kv_connector.v1.base import ExportRelease
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
     HiSparseConnectorScheduler,
@@ -6693,6 +6692,7 @@ def test_abort_request_waiting_for_remote_kvs():
 
     # set request to waiting for remote KVs, and abort it
     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.ledger.import_started(request)
     scheduler.finish_requests((request.request_id,), RequestStatus.FINISHED_ABORTED)
     assert request.status == RequestStatus.FINISHED_ABORTED
 
@@ -6732,43 +6732,36 @@ def test_abort_request_finished_recving():
     assert not scheduler.finished_recving_kv_req_ids
 
 
-@pytest.mark.parametrize("remote_readers_only", [True, False])
-def test_abort_drops_only_remote_read_exports(monkeypatch, remote_readers_only):
+def test_dropped_export_stays_pinned_and_is_offered_once(monkeypatch):
     scheduler = create_scheduler(use_kv_connector=True)
     (request,) = create_requests(num_requests=1)
     scheduler.add_request(request)
     scheduler.schedule()
     num_free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
 
-    # The connector keeps the blocks after the request finishes, either for a
-    # remote reader only or also for something local such as an async save.
+    # The connector keeps the blocks after the request finishes for a remote
+    # reader.
     for name in ("request_finished", "request_finished_all_groups"):
         monkeypatch.setattr(
             scheduler.connector, name, lambda *a, **k: (True, None), raising=False
         )
-    release = (
-        ExportRelease.FREE_ON_FINISHED_SENDING
-        if remote_readers_only
-        else ExportRelease.KEPT
-    )
     offered: list[Request] = []
     monkeypatch.setattr(
         scheduler.connector,
         "cancel_kv_transfers",
-        lambda exports, imports: offered.extend(exports) or release,
+        lambda exports, imports: offered.extend(exports),
     )
     scheduler.finish_requests((request.request_id,), RequestStatus.FINISHED_ABORTED)
     assert scheduler.ledger.pins_blocks()
 
-    dropped = scheduler.drop_retained_exports()
-    assert dropped == int(remote_readers_only)
-    # Dropped or not, the blocks stay pinned until the connector reports the
-    # export finished: a read in flight may still use them.
+    scheduler.drop_retained_exports()
+    # The blocks stay pinned until the connector reports the export finished:
+    # a read in flight may still use them.
     assert scheduler.ledger.pins_blocks()
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_free
     assert request.request_id in scheduler.requests
-    # Either way the export is not offered again.
-    assert scheduler.drop_retained_exports() == 0
+    # The export is not offered again.
+    scheduler.drop_retained_exports()
     assert offered == [request]
 
 
@@ -6790,9 +6783,7 @@ def test_abort_all_frees_dropped_exports_when_connector_reports(monkeypatch):
     monkeypatch.setattr(
         scheduler.connector,
         "cancel_kv_transfers",
-        lambda exports, imports: (
-            dropped.extend(exports) or ExportRelease.FREE_ON_FINISHED_SENDING
-        ),
+        lambda exports, imports: dropped.extend(exports),
     )
     # The prefill finished; its blocks are kept for a remote reader.
     scheduler.finish_requests(
@@ -6834,15 +6825,12 @@ def test_retract_again_drops_late_exports_and_skips_retracted_loads(monkeypatch)
         )
     dropped: list[Request] = []
     withdrawn: list[Request] = []
-    monkeypatch.setattr(
-        scheduler.connector,
-        "cancel_kv_transfers",
-        lambda exports, imports: (
-            dropped.extend(exports)
-            or withdrawn.extend(imports)
-            or ExportRelease.FREE_ON_FINISHED_SENDING
-        ),
-    )
+
+    def cancel_kv_transfers(exports, imports):
+        dropped.extend(exports)
+        withdrawn.extend(imports)
+
+    monkeypatch.setattr(scheduler.connector, "cancel_kv_transfers", cancel_kv_transfers)
     # The decode's remote load is in flight.
     scheduler.ledger.import_started(decode)
 
@@ -6860,7 +6848,7 @@ def test_retract_again_drops_late_exports_and_skips_retracted_loads(monkeypatch)
     assert dropped == [prefill] and withdrawn == [decode]
     # Dropped, but pinned until the connector reports no read uses it.
     assert scheduler.ledger.pins_blocks()
-    assert not scheduler.ledger.droppable_exports()
+    assert not scheduler.ledger.take_droppable_exports()
     assert prefill.request_id in scheduler.requests
 
 

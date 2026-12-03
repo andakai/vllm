@@ -35,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_current_attn_backends_and_specs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    ExportRelease,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
@@ -913,13 +912,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def cancel_kv_transfers(
         self, exports: list["Request"], imports: list["Request"]
-    ) -> ExportRelease:
+    ) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.drop_exports(exports)
         self.connector_scheduler.withdraw_imports(imports)
-        # The worker reports each export in finished_sending once no send
-        # reads it.
-        return ExportRelease.FREE_ON_FINISHED_SENDING
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
@@ -1211,10 +1207,8 @@ class MooncakeConnectorScheduler:
                 self._exports_to_drop.add(params["transfer_id"])
 
     def has_pending_control_messages(self) -> bool:
-        """Drops and withdrawals queued for the worker. They leave with the
-        next step's metadata, so the engine must take that step even when
-        nothing else needs one (e.g. a paused D whose only import was still
-        pending when it was withdrawn)."""
+        """Drops and withdrawals queued for the worker; only the next step's
+        metadata carries them."""
         return bool(self._withdrawals or self._exports_to_drop)
 
     def withdraw_imports(self, requests: list["Request"]) -> None:
@@ -2027,8 +2021,7 @@ class MooncakeConnectorWorker:
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Aborted before export (woken by record_send_reqs) or
-                    # expired: the reply omits it and the decoder settles it.
+                    # Aborted before export or expired: the reply omits it.
                     logger.warning(
                         "Request %s was aborted or expired before sending on P side.",
                         d_req_id,
@@ -2087,8 +2080,7 @@ class MooncakeConnectorWorker:
                     and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
                 ):
                     self.finished_sending_reqs.add(send_meta.p_req_id)
-                    # A later pull for it (e.g. the release pull of a request
-                    # rejected after admission) must fail, not wait.
+                    # A later pull for it must fail, not wait.
                     self._tombstone(send_meta.transfer_id)
 
             response = MooncakeXferResponse(
@@ -3206,7 +3198,6 @@ class MooncakeConnectorWorker:
                     )
         # The request finished (e.g. aborted) before its KV was exported.
         self._drop_transfers(metadata.reqs_not_processed)
-        # The scheduler dropped these exports (abort, or a clearing pause).
         self._drop_transfers(metadata.exports_to_drop)
 
     def _tombstone(self, transfer_id: TransferId) -> None:
@@ -3217,18 +3208,16 @@ class MooncakeConnectorWorker:
         self._expired_transfer_ids[transfer_id] = time.perf_counter()
 
     def _drop_transfers(self, transfer_ids: Iterable[TransferId]) -> None:
-        """P is done with these transfers: fail the pulls that wait for them
-        or come later, and report their exported KV finished once no send
-        reads it. The worker may never have seen a transfer (no KeyError)."""
+        """Fail the pulls that wait for these transfers or come later, and
+        report their exported KV finished once no send reads it."""
         for transfer_id in transfer_ids:
             self._tombstone(transfer_id)
             send_meta = self.reqs_need_send.get(transfer_id)
             if send_meta is None:
                 continue
             if not send_meta.ready.is_set():
-                # Not exported yet. Wake waiters: they find the entry gone and
-                # the reply omits them, which the decoder settles as failed on
-                # FINISH. An export that arrives later is freed at once.
+                # Not exported yet: the woken pulls find it gone and fail. A
+                # later export is freed at once.
                 del self.reqs_need_send[transfer_id]
                 send_meta.ready.set()
             elif send_meta.sending == 0:

@@ -14,7 +14,6 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
-    ExportRelease,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -711,12 +710,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def cancel_kv_transfers(
         self, exports: list["Request"], imports: list["Request"]
-    ) -> ExportRelease:
-        # The blocks are freed only once no child needs them any more.
-        releases = {c.cancel_kv_transfers(exports, imports) for c in self._connectors}
-        if ExportRelease.KEPT in releases:
-            return ExportRelease.KEPT
-        return ExportRelease.FREE_ON_FINISHED_SENDING
+    ) -> None:
+        for c in self._connectors:
+            c.cancel_kv_transfers(exports, imports)
 
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)

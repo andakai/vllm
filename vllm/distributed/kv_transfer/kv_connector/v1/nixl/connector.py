@@ -23,7 +23,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
-    ExportRelease,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -408,15 +407,11 @@ class NixlPullConnector(NixlBaseConnector):
 
     def cancel_kv_transfers(
         self, exports: list["Request"], imports: list["Request"]
-    ) -> ExportRelease:
-        # D: stop renewing the leases of loads it no longer wants, so that P
-        # frees them when the lease ends. A load in flight still settles.
+    ) -> None:
+        # D stops renewing the leases, so P frees the blocks when they end.
+        # P keeps exports: NIXL cannot revoke a read D has posted.
         if self.connector_scheduler is not None:
             self.connector_scheduler.stop_heartbeats(r.request_id for r in imports)
-        # P: NIXL cannot revoke a read D has posted, and D reads up to the
-        # lease deadline its own heartbeats extend. Only the read's completion
-        # notification or the lease expiry shows that no read uses the blocks.
-        return ExportRelease.KEPT
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

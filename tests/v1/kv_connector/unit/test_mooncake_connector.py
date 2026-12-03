@@ -2225,14 +2225,14 @@ def test_paused_decode_steps_until_last_withdrawal_is_sent():
     scheduler.retract_kv_transfers()
     assert not scheduler.ledger.needs_driving()
     assert scheduler.has_requests()
-    assert not scheduler.quiesced("keep", True)
+    assert scheduler.kv_blocks_in_use()
 
     meta = scheduler.schedule().kv_connector_metadata
     assert meta.withdrawals["my-engine-id"].transfer_ids == ["xfer-1"]
     assert not scheduler.connector.has_pending_push_work()
     # Sent: the clearing pause may complete; the kept request prefills
     # locally after it.
-    assert scheduler.quiesced("keep", True)
+    assert not (scheduler.has_pending_flush() or scheduler.kv_blocks_in_use())
     assert not scheduler.has_requests()
 
 

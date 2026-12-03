@@ -272,9 +272,7 @@ class EngineCore:
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
-        # Pauses whose completion condition (scheduler.quiesced) is not met
-        # yet, in arrival order; re-checked after every step and whenever the
-        # engine is idle. Each completes on its own row of the pause table.
+        # Pauses not complete yet, in arrival order.
         self._pending_pauses: list[tuple[Future[Any], PauseMode, bool, bool]] = []
 
         # Mark the startup heap as static so that it's ignored by GC.
@@ -613,9 +611,9 @@ class EngineCore:
         # (i.e. client-aborted vs stop criteria met).
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 
-    def drop_retained_kv_exports(self) -> int:
+    def drop_retained_kv_exports(self) -> None:
         """Stop keeping finished requests' KV for remote readers."""
-        return self.scheduler.drop_retained_exports()
+        self.scheduler.drop_retained_exports()
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -1060,7 +1058,6 @@ class EngineCore:
             # Also drops the exports kept for remote readers.
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
         if mode != "wait" and clear_cache:
-            # After an abort only requests added later are left to retract.
             self.scheduler.retract_kv_transfers()
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
@@ -1079,6 +1076,14 @@ class EngineCore:
         self._finish_pause(clear_cache, reset_connector)
 
         return None
+
+    def _has_pending_compute(self) -> bool:
+        """An in-flight batch that scheduled tokens. Zero-token batches that
+        only drive KV transfers don't count."""
+        return self.batch_queue is not None and any(
+            scheduler_output.total_num_scheduled_tokens > 0
+            for _, scheduler_output, *_ in self.batch_queue
+        )
 
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
@@ -1198,8 +1203,8 @@ class EngineCore:
         """
         if not (
             self.is_scheduler_paused()
-            and not self.scheduler.has_requests()
-            and not self.batch_queue
+            and not self.scheduler.kv_blocks_in_use()
+            and not self._has_pending_compute()
         ):
             raise RuntimeError(
                 "release_kv_cache_memory() requires a completed pause first"
@@ -1812,9 +1817,8 @@ class EngineCoreProc(EngineCore):
             and not self.engines_running
             and not self.batch_queue
         ):
-            # The KV cache is released, so KV transfers are not driven: they
-            # wait for wake_up, and a sleeping D renews no leases (P frees the
-            # blocks when they end, D's later reads fail by the lease check).
+            # KV transfers wait for wake_up: a sleeping D renews no leases,
+            # so P frees the blocks when they end.
             return (
                 self.scheduler.has_unfinished_requests()
                 or self.scheduler.has_finished_requests()
@@ -2482,7 +2486,6 @@ class EngineCoreProc(EngineCore):
             raise ValueError(f"Invalid pause mode: {mode}")
         if mode == "keep" and any(p[1] == "wait" for p in self._pending_pauses):
             # Keep stops scheduling, so the pending wait could never drain.
-            # Rejected before anything changes; abort can still escalate.
             raise RuntimeError(
                 "Cannot pause with mode='keep' while a mode='wait' pause is "
                 "still draining; resume first or pause with mode='abort'."
@@ -2493,13 +2496,7 @@ class EngineCoreProc(EngineCore):
                 None, RequestStatus.FINISHED_ABORTED
             )
             self._send_abort_outputs(aborted_reqs)
-            # Aborting everything also drops the exports kept for a remote
-            # reader instead of waiting for it (it may be paused or asleep and
-            # keep renewing them indefinitely).
         if mode != "wait" and clear_cache:
-            # The kept requests' remote loads become local prefills, so the
-            # reset needs to wait only for the transfers in flight. After an
-            # abort only the requests added until resume are left to retract.
             self.scheduler.retract_kv_transfers()
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
@@ -2510,7 +2507,6 @@ class EngineCoreProc(EngineCore):
             self._finish_pause(clear_cache, reset_connector)
             return None
 
-        # Earlier pending pauses stay pending: each caller gets a result.
         future = Future[Any]()
         self._pending_pauses.append((future, mode, clear_cache, reset_connector))
         return future
@@ -2531,8 +2527,6 @@ class EngineCoreProc(EngineCore):
         self.reject_new_requests = False
         pending, self._pending_pauses = self._pending_pauses, []
         for future, *_ in pending:
-            # The operation waiting inside the pause ends with it; its caller
-            # must not see a success that never happened.
             future.set_exception(RuntimeError("Resumed before the pause completed."))
 
     def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
@@ -2582,31 +2576,29 @@ class EngineCoreProc(EngineCore):
     def _begin_pause(self) -> None:
         """Hook for engines that must agree on a pause before going idle."""
 
-    def _has_pending_compute(self) -> bool:
-        """An in-flight batch that scheduled tokens (async scheduling). The
-        zero-token connector-only batches that KV transfers keep producing
-        are not compute."""
-        return self.batch_queue is not None and any(
-            scheduler_output.total_num_scheduled_tokens > 0
-            for _, scheduler_output, *_ in self.batch_queue
-        )
-
     def _pause_ready(self, mode: PauseMode, clear_cache: bool) -> bool:
-        """The pause table: no compute in flight, plus whatever the mode
-        requires of the scheduler (see Scheduler.quiesced)."""
-        return (
-            not self.engines_running
-            and not self._has_pending_compute()
-            and self.scheduler.quiesced(mode, clear_cache)
+        """A keep pause leaves the KV cache in place. Any other pause, or one
+        that clears the cache or prepares a checkpoint, also waits until no
+        KV block is in use."""
+        if (
+            self.engines_running
+            or self._has_pending_compute()
+            or self.scheduler.has_pending_flush()
+        ):
+            return False
+        keeps_kv_cache = (
+            mode == "keep"
+            and not clear_cache
+            and self._checkpoint_state != CheckpointState.PREPARING
         )
+        return keeps_kv_cache or not self.scheduler.kv_blocks_in_use()
 
     def _maybe_finish_pause(self) -> None:
-        """Complete each pending pause whose table row is satisfied."""
+        """Complete every pending pause that is ready."""
         if not self._pending_pauses:
             return
         if any(mode == "keep" and clear for _, mode, clear, _ in self._pending_pauses):
-            # Prefills in flight at the pause have finished since, and
-            # requests may have been added: retract their transfers too.
+            # Retract the transfers that appeared since the pause.
             self.scheduler.retract_kv_transfers()
         still_pending = []
         for pending in self._pending_pauses:

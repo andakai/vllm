@@ -1228,7 +1228,7 @@ def test_clearing_keep_pause_turns_remote_loads_into_local_prefills(stage):
     scheduler.retract_kv_transfers()
     if stage in ("in_flight", "failed"):
         # The remote may still write the blocks until the load settles.
-        assert not scheduler.quiesced("keep", clear_cache=True)
+        assert scheduler.kv_blocks_in_use()
         assert not scheduler.reset_prefix_cache(reset_running_requests=True)
         (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request_id)
         scheduler.update_from_output(
@@ -1243,7 +1243,7 @@ def test_clearing_keep_pause_turns_remote_loads_into_local_prefills(stage):
     assert request.status == RequestStatus.WAITING
     assert request.num_computed_tokens == 0
     assert not request.kv_transfer_params["do_remote_prefill"]
-    assert scheduler.quiesced("keep", clear_cache=True)
+    assert not (scheduler.has_pending_flush() or scheduler.kv_blocks_in_use())
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
 
     scheduler.set_pause_state(PauseState.UNPAUSED)

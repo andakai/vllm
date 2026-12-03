@@ -281,7 +281,6 @@ def test_cancelled_loads_stop_renewing_and_exports_are_kept():
     """D stops renewing the leases of loads it cancels (retracted or aborted),
     so P frees them when the lease ends. P keeps cancelled exports: NIXL
     cannot revoke a read D has already posted."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import ExportRelease
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
         NixlConnector,
     )
@@ -294,6 +293,6 @@ def test_cancelled_loads_stop_renewing_and_exports_are_kept():
     connector.connector_scheduler = s
 
     export = create_request(request_id=3, do_remote_decode=True)
-    assert connector.cancel_kv_transfers([export], [cancelled]) == ExportRelease.KEPT
+    connector.cancel_kv_transfers([export], [cancelled])
     assert s._heartbeat_by_engine[_ENGINE_A].req_ids == {"prefill-2"}
     assert "id-1" not in s._heartbeat_req_engine
